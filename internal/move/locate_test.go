@@ -137,6 +137,16 @@ func TestAsksWhichPdsWhenThereAreSeveral(t *testing.T) {
 	}
 }
 
+func TestInputEndingBeforeAChoiceListsThem(t *testing.T) {
+	docker := composeDocker(t, "pds")
+	docker.others = []map[string]any{otherContainer("staging", "ghcr.io/bluesky-social/pds:0.4", "PDS_HOSTNAME=staging.example.com")}
+
+	_, _, err := locate(LocateOptions{Docker: docker, Interactive: true, In: strings.NewReader("")})
+	if err == nil || !strings.Contains(err.Error(), "--container") {
+		t.Fatalf("got %v", err)
+	}
+}
+
 func TestAServerConnectedBeforeIsChosenWithoutAsking(t *testing.T) {
 	docker := composeDocker(t, "pds")
 	docker.others = []map[string]any{otherContainer("staging", "ghcr.io/bluesky-social/pds:0.4", "PDS_HOSTNAME=staging.example.com")}

@@ -155,15 +155,17 @@ func (o LocateOptions) choose(cands []candidate) (*candidate, string, error) {
 		}
 		fmt.Fprintf(&list, "  %d. %s, %s (%s)\n", i+1, c.hostname, c.label, state)
 	}
+	listed := fmt.Errorf("%d PDSes were found on this machine:\n%sPass --container with the container's name, --service with the systemd unit, or --env with the configuration file's path", len(cands), list.String())
 	if !o.Interactive {
-		return nil, "", fmt.Errorf("%d PDSes were found on this machine:\n%sPass --container with the container's name, --service with the systemd unit, or --env with the configuration file's path", len(cands), list.String())
+		return nil, "", listed
 	}
 	fmt.Fprintf(o.Out, "%d PDSes were found on this machine:\n%s", len(cands), list.String())
 	for {
 		fmt.Fprintf(o.Out, "Enter the number of the one to move: ")
 		line, err := readLine(o.In)
 		if err != nil {
-			return nil, "", errors.New("no PDS was chosen")
+			fmt.Fprintln(o.Out)
+			return nil, "", listed
 		}
 		if n, err := strconv.Atoi(line); err == nil && n >= 1 && n <= len(cands) {
 			return &cands[n-1], "", nil

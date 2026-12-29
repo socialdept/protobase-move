@@ -182,9 +182,15 @@ func readToken(in io.Reader, prompt io.Writer, terminal bool) (string, error) {
 	return token, nil
 }
 
+// isTerminal reports whether f is a terminal. /dev/null is a character
+// device too, so it is ruled out by name.
 func isTerminal(f *os.File) bool {
 	info, err := f.Stat()
-	return err == nil && info.Mode()&os.ModeCharDevice != 0
+	if err != nil || info.Mode()&os.ModeCharDevice == 0 {
+		return false
+	}
+	null, err := os.Stat(os.DevNull)
+	return err != nil || !os.SameFile(info, null)
 }
 
 type options struct {
