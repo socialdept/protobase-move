@@ -1,0 +1,209 @@
+// protobase-move moves a Bluesky reference PDS on this machine into
+// Protobase, with its hostname, accounts, sessions and blobs.
+//
+//	protobase-move connect    read the token, check it and report this server, copying nothing
+//	protobase-move precopy    copy blobs and databases while the PDS runs
+//	protobase-move cutover    stop the PDS, send the rest and hand it over
+//	protobase-move rollback   stop the copy on Protobase and start the PDS here
+//	protobase-move status     show the import slot and its progress
+//
+// connect saves the import slot's token for this server, so the other
+// commands find it. PROTOBASE_MOVE_TOKEN or --token-file override it. Run it as a user that can use docker and read the PDS's
+// directory, usually root.
+package main
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+
+	"github.com/socialdept/protobase-move/internal/move"
+	"github.com/socialdept/protobase-move/internal/version"
+)
+
+const usage = `protobase-move moves a Bluesky reference PDS on this machine into Protobase.
+
+Commands:
+  connect    Check the token and report this server to Protobase. Copies nothing.
+             Paste the token when asked, or pipe it in. A token given as an
+             argument shows in the process list and the shell's history.
+  precopy    Copy blobs and databases while the PDS runs. Run it as often as needed.
+  cutover    Stop the PDS, send what changed, and start it on Protobase.
+  rollback   Stop the copy on Protobase and start the PDS here again.
+  status     Show the import slot and its progress.
+  version    Print the version.
+
+connect saves the token for this server, so the other commands need none.
+PROTOBASE_MOVE_TOKEN or --token-file take its place, for scripts.
+
+Options:
+`
+
+func main() {
+	if err := run(os.Args[1:]); err != nil {
+		fmt.Fprintln(os.Stderr, "protobase-move:", err)
+		os.Exit(1)
+	}
+}
+
+func run(args []string) error {
+	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
+		printUsage(flags(nil))
+		return nil
+	}
+	command := args[0]
+	if command == "version" {
+		fmt.Println(version.Version)
+		return nil
+	}
+
+	opts := &options{}
+	fs := flags(opts)
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+
+	given := ""
+	if command == "connect" {
+		if fs.NArg() > 0 {
+			// Flags may come after the token too.
+			given = strings.TrimSpace(fs.Arg(0))
+			if err := fs.Parse(fs.Args()[1:]); err != nil {
+				return err
+			}
+		} else {
+			var err error
+			if given, err = readToken(os.Stdin, os.Stderr, isTerminal(os.Stdin)); err != nil {
+				return err
+			}
+		}
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected %q", fs.Arg(0))
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	client := &move.Client{API: opts.api, UploadURL: opts.uploadURL}
+	mover, err := move.New(ctx, client, move.CLI{Binary: opts.docker}, opts.container, opts.dir, os.Stdout, os.Stdin)
+	if err != nil {
+		return err
+	}
+	mover.Workers = opts.workers
+
+	if client.Token, err = opts.token(given, mover.Source.Hostname); err != nil {
+		return err
+	}
+
+	switch command {
+	case "connect":
+		if err := mover.Connect(ctx); err != nil {
+			return err
+		}
+		return saveToken(mover.Source.Hostname, client.Token)
+	case "precopy":
+		if err := mover.Precopy(ctx); err != nil {
+			if ctx.Err() != nil {
+				return errors.New("stopped. What was sent is kept, and the next precopy carries on from there")
+			}
+			return err
+		}
+		return nil
+	case "cutover":
+		return mover.Cutover(ctx, opts.yes)
+	case "rollback":
+		return mover.Rollback(ctx)
+	case "status":
+		return mover.Status(ctx)
+	default:
+		printUsage(fs)
+		return fmt.Errorf("unknown command %q", command)
+	}
+}
+
+// readToken reads the token from one line of input, asking for it when the
+// input is a terminal.
+func readToken(in io.Reader, prompt io.Writer, terminal bool) (string, error) {
+	if terminal {
+		fmt.Fprint(prompt, "Paste the token shown on the server's page: ")
+	}
+	line, err := bufio.NewReader(in).ReadString('\n')
+	token := strings.TrimSpace(line)
+	if token == "" {
+		if err != nil && !errors.Is(err, io.EOF) {
+			return "", fmt.Errorf("the token could not be read: %w", err)
+		}
+		return "", errors.New("no token given. Paste the token shown on the server's page")
+	}
+	return token, nil
+}
+
+func isTerminal(f *os.File) bool {
+	info, err := f.Stat()
+	return err == nil && info.Mode()&os.ModeCharDevice != 0
+}
+
+type options struct {
+	api, uploadURL, tokenFile, container, dir, docker string
+	workers                                           int
+	yes                                               bool
+}
+
+func flags(o *options) *flag.FlagSet {
+	if o == nil {
+		o = &options{}
+	}
+	fs := flag.NewFlagSet("protobase-move", flag.ContinueOnError)
+	fs.StringVar(&o.api, "api", env("PROTOBASE_MOVE_API", "https://protobase.at"), "Protobase's address")
+	fs.StringVar(&o.uploadURL, "upload-url", os.Getenv("PROTOBASE_MOVE_UPLOAD_URL"), "Where uploads go, when not the address Protobase gives")
+	fs.StringVar(&o.tokenFile, "token-file", "", "A file holding the import slot's token")
+	fs.StringVar(&o.container, "container", "pds", "The PDS container's name")
+	fs.StringVar(&o.dir, "dir", "", "The directory mounted at /pds, when the container mounts none")
+	fs.StringVar(&o.docker, "docker", "docker", "The docker binary")
+	fs.IntVar(&o.workers, "workers", 8, "How many blobs upload at once")
+	fs.BoolVar(&o.yes, "yes", false, "Cut over without asking")
+	return fs
+}
+
+// token is the one given to connect, then --token-file, then
+// PROTOBASE_MOVE_TOKEN, then the one connect saved for this server.
+func (o *options) token(given, hostname string) (string, error) {
+	if given != "" {
+		return given, nil
+	}
+	if o.tokenFile != "" {
+		raw, err := os.ReadFile(o.tokenFile)
+		if err != nil {
+			return "", err
+		}
+		return strings.TrimSpace(string(raw)), nil
+	}
+	if token := strings.TrimSpace(os.Getenv("PROTOBASE_MOVE_TOKEN")); token != "" {
+		return token, nil
+	}
+	if token := savedToken(hostname); token != "" {
+		return token, nil
+	}
+	return "", fmt.Errorf("no token for %s. Run protobase-move connect with the token shown on the server's page", hostname)
+}
+
+func printUsage(fs *flag.FlagSet) {
+	fmt.Fprint(os.Stderr, usage)
+	fs.SetOutput(os.Stderr)
+	fs.PrintDefaults()
+}
+
+func env(name, fallback string) string {
+	if value := os.Getenv(name); value != "" {
+		return value
+	}
+	return fallback
+}
