@@ -1,6 +1,8 @@
 // protobase-move moves a Bluesky reference PDS on this machine into
 // Protobase, with its hostname, accounts, sessions and blobs.
 //
+//	protobase-move find       show the PDS found on this machine
+//	protobase-move check      copy the databases here and check them, sending nothing
 //	protobase-move connect    read the token, check it and report this server, copying nothing
 //	protobase-move precopy    copy blobs and databases while the PDS runs
 //	protobase-move cutover    stop the PDS, send the rest and hand it over
@@ -8,8 +10,8 @@
 //	protobase-move status     show the import slot and its progress
 //
 // connect saves the import slot's token for this server, so the other
-// commands find it. PROTOBASE_MOVE_TOKEN or --token-file override it. Run it as a user that can use docker and read the PDS's
-// directory, usually root.
+// commands find it. PROTOBASE_MOVE_TOKEN or --token-file override it. Run it
+// as root, or as a user that can use docker and read the PDS's directory.
 package main
 
 import (
@@ -31,6 +33,9 @@ import (
 const usage = `protobase-move moves a Bluesky reference PDS on this machine into Protobase.
 
 Commands:
+  find       Show the PDS found on this machine and where its data is.
+  check      Copy the databases here and check them, and list the blobs.
+             Sends nothing to Protobase.
   connect    Check the token and report this server to Protobase. Copies nothing.
              Paste the token when asked, or pipe it in. A token given as an
              argument shows in the process list and the shell's history.
@@ -42,6 +47,10 @@ Commands:
 
 connect saves the token for this server, so the other commands need none.
 PROTOBASE_MOVE_TOKEN or --token-file take its place, for scripts.
+
+The PDS is found by itself: a Docker container running the reference PDS, or
+a PDS process on this machine, under systemd or not. When several are found,
+or none, protobase-move asks. --container or --env name it directly.
 
 Options:
 `
@@ -71,33 +80,59 @@ func run(args []string) error {
 	}
 
 	given := ""
-	if command == "connect" {
-		if fs.NArg() > 0 {
-			// Flags may come after the token too.
-			given = strings.TrimSpace(fs.Arg(0))
-			if err := fs.Parse(fs.Args()[1:]); err != nil {
-				return err
-			}
-		} else {
-			var err error
-			if given, err = readToken(os.Stdin, os.Stderr, isTerminal(os.Stdin)); err != nil {
-				return err
-			}
+	if command == "connect" && fs.NArg() > 0 {
+		// Flags may come after the token too.
+		given = strings.TrimSpace(fs.Arg(0))
+		if err := fs.Parse(fs.Args()[1:]); err != nil {
+			return err
 		}
 	}
 	if fs.NArg() > 0 {
 		return fmt.Errorf("unexpected %q", fs.Arg(0))
 	}
+	switch command {
+	case "find", "check", "connect", "precopy", "cutover", "rollback", "status":
+	default:
+		printUsage(fs)
+		return fmt.Errorf("unknown command %q", command)
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	stdin := bufio.NewReader(os.Stdin)
+	terminal := isTerminal(os.Stdin)
 	client := &move.Client{API: opts.api, UploadURL: opts.uploadURL}
-	mover, err := move.New(ctx, client, move.CLI{Binary: opts.docker}, opts.container, opts.dir, os.Stdout, os.Stdin)
+	mover, err := move.New(ctx, client, move.LocateOptions{
+		Docker:       move.CLI{Binary: opts.docker},
+		Container:    opts.container,
+		Dir:          opts.dir,
+		EnvFile:      opts.envFile,
+		Service:      opts.service,
+		StopCommand:  opts.stopCommand,
+		StartCommand: opts.startCommand,
+		Interactive:  terminal,
+		Known:        func(hostname string) bool { return savedToken(hostname) != "" },
+	}, os.Stdout, stdin)
 	if err != nil {
 		return err
 	}
 	mover.Workers = opts.workers
+
+	switch command {
+	case "find":
+		mover.Describe()
+		return nil
+	case "check":
+		mover.Describe()
+		return mover.Check(ctx)
+	case "connect":
+		if given == "" {
+			if given, err = readToken(stdin, os.Stderr, terminal); err != nil {
+				return err
+			}
+		}
+	}
 
 	if client.Token, err = opts.token(given, mover.Source.Hostname); err != nil {
 		return err
@@ -121,11 +156,8 @@ func run(args []string) error {
 		return mover.Cutover(ctx, opts.yes)
 	case "rollback":
 		return mover.Rollback(ctx)
-	case "status":
-		return mover.Status(ctx)
 	default:
-		printUsage(fs)
-		return fmt.Errorf("unknown command %q", command)
+		return mover.Status(ctx)
 	}
 }
 
@@ -135,7 +167,11 @@ func readToken(in io.Reader, prompt io.Writer, terminal bool) (string, error) {
 	if terminal {
 		fmt.Fprint(prompt, "Paste the token shown on the server's page: ")
 	}
-	line, err := bufio.NewReader(in).ReadString('\n')
+	reader, ok := in.(*bufio.Reader)
+	if !ok {
+		reader = bufio.NewReader(in)
+	}
+	line, err := reader.ReadString('\n')
 	token := strings.TrimSpace(line)
 	if token == "" {
 		if err != nil && !errors.Is(err, io.EOF) {
@@ -152,9 +188,11 @@ func isTerminal(f *os.File) bool {
 }
 
 type options struct {
-	api, uploadURL, tokenFile, container, dir, docker string
-	workers                                           int
-	yes                                               bool
+	api, uploadURL, tokenFile, docker string
+	container, dir, envFile, service  string
+	stopCommand, startCommand         string
+	workers                           int
+	yes                               bool
 }
 
 func flags(o *options) *flag.FlagSet {
@@ -165,8 +203,12 @@ func flags(o *options) *flag.FlagSet {
 	fs.StringVar(&o.api, "api", env("PROTOBASE_MOVE_API", "https://protobase.at"), "Protobase's address")
 	fs.StringVar(&o.uploadURL, "upload-url", os.Getenv("PROTOBASE_MOVE_UPLOAD_URL"), "Where uploads go, when not the address Protobase gives")
 	fs.StringVar(&o.tokenFile, "token-file", "", "A file holding the import slot's token")
-	fs.StringVar(&o.container, "container", "pds", "The PDS container's name")
-	fs.StringVar(&o.dir, "dir", "", "The directory mounted at /pds, when the container mounts none")
+	fs.StringVar(&o.container, "container", "", "The PDS container's name, when it is not found by itself")
+	fs.StringVar(&o.dir, "dir", "", "The directory holding the container's pds.env, when it is not mounted at /pds")
+	fs.StringVar(&o.envFile, "env", "", "The configuration file of a PDS running outside Docker")
+	fs.StringVar(&o.service, "service", "", "The systemd unit of a PDS running outside Docker, when it is not found by itself")
+	fs.StringVar(&o.stopCommand, "stop-command", "", "A shell command that stops a PDS running outside Docker without systemd")
+	fs.StringVar(&o.startCommand, "start-command", "", "A shell command that starts it again")
 	fs.StringVar(&o.docker, "docker", "docker", "The docker binary")
 	fs.IntVar(&o.workers, "workers", 8, "How many blobs upload at once")
 	fs.BoolVar(&o.yes, "yes", false, "Cut over without asking")

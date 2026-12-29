@@ -40,8 +40,10 @@ var sealedKeys = []string{
 }
 
 // SealableEnv is the part of pds.env sent to Protobase, as KEY=VALUE lines.
-func SealableEnv(contents string) string {
-	env := ParseEnv(contents)
+func SealableEnv(contents string) string { return sealable(ParseEnv(contents)) }
+
+// sealable is the part of the PDS's configuration sent to Protobase.
+func sealable(env map[string]string) string {
 	var b strings.Builder
 	for _, key := range sealedKeys {
 		if value, ok := env[key]; ok {

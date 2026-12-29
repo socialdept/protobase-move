@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -34,6 +35,36 @@ type fakeDocker struct {
 	repos    int
 	commands []string
 	snapshot map[string]string
+
+	// name is the PDS container's name, "pds" when empty. noEnvFile leaves
+	// pds.env out of the mounts and puts the configuration in the
+	// container's environment, the way a Compose file with environment:
+	// does. others are more containers on the machine.
+	name   string
+	env    []string
+	others []map[string]any
+}
+
+func (d *fakeDocker) pdsName() string {
+	if d.name == "" {
+		return "pds"
+	}
+	return d.name
+}
+
+func (d *fakeDocker) inspectAll() map[string]map[string]any {
+	all := map[string]map[string]any{
+		d.pdsName(): {
+			"Name":   "/" + d.pdsName(),
+			"Config": map[string]any{"Image": "ghcr.io/bluesky-social/pds:0.4", "Env": append([]string{"PDS_PORT=3000", "NODE_ENV=production"}, d.env...), "WorkingDir": "/app"},
+			"Mounts": []map[string]string{{"Source": d.dir, "Destination": "/pds"}},
+			"State":  map[string]bool{"Running": d.running},
+		},
+	}
+	for _, other := range d.others {
+		all[strings.TrimPrefix(other["Name"].(string), "/")] = other
+	}
+	return all
 }
 
 func (d *fakeDocker) Run(_ context.Context, args ...string) (string, error) {
@@ -41,12 +72,24 @@ func (d *fakeDocker) Run(_ context.Context, args ...string) (string, error) {
 	defer d.mu.Unlock()
 	d.commands = append(d.commands, args[0])
 	switch args[0] {
+	case "ps":
+		var names []string
+		for name := range d.inspectAll() {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		return strings.Join(names, "\n") + "\n", nil
 	case "container":
-		raw, _ := json.Marshal(map[string]any{
-			"Config": map[string]string{"Image": "ghcr.io/bluesky-social/pds:0.4"},
-			"Mounts": []map[string]string{{"Source": d.dir, "Destination": "/pds"}},
-			"State":  map[string]bool{"Running": d.running},
-		})
+		all := d.inspectAll()
+		var found []map[string]any
+		for _, name := range args[2:] {
+			c, ok := all[name]
+			if !ok {
+				return "[]", fmt.Errorf("docker container: Error: No such container: %s", name)
+			}
+			found = append(found, c)
+		}
+		raw, _ := json.Marshal(found)
 		return string(raw), nil
 	case "stop":
 		d.running = false
@@ -63,17 +106,41 @@ func (d *fakeDocker) Run(_ context.Context, args ...string) (string, error) {
 			return "", fmt.Errorf("container is not running")
 		}
 		_ = script
+		raw, err := os.ReadFile(filepath.Join(d.dir, "data", ".protobase-move", "jobs.json"))
+		if err != nil {
+			return "", err
+		}
+		var jobs []job
+		json.Unmarshal(raw, &jobs)
 		var results []Snapshot
-		for path, contents := range d.snapshot {
-			full := filepath.Join(d.dir, "data", ".protobase-move", "snapshot", filepath.FromSlash(path))
+		for _, j := range jobs {
+			contents, ok := d.snapshot[j.To]
+			if !ok {
+				continue
+			}
+			full := filepath.Join(d.dir, "data", ".protobase-move", "snapshot", filepath.FromSlash(j.To))
 			os.MkdirAll(filepath.Dir(full), 0o755)
 			os.WriteFile(full, []byte(contents), 0o644)
-			results = append(results, Snapshot{Path: path, Check: "ok"})
+			results = append(results, Snapshot{Path: j.To, Check: "ok"})
 		}
-		raw, _ := json.Marshal(results)
-		return resultMarker + string(raw), nil
+		out, _ := json.Marshal(results)
+		return resultMarker + string(out), nil
 	}
 	return "", fmt.Errorf("unexpected docker %v", args)
+}
+
+// write sets one of the PDS's files, on disk and in what a snapshot copies.
+func (d *fakeDocker) write(path, contents string) {
+	d.snapshot[path] = contents
+	full := filepath.Join(d.dir, "data", filepath.FromSlash(path))
+	os.MkdirAll(filepath.Dir(full), 0o755)
+	os.WriteFile(full, []byte(contents), 0o644)
+}
+
+// remove deletes one of the PDS's files.
+func (d *fakeDocker) remove(path string) {
+	delete(d.snapshot, path)
+	os.Remove(filepath.Join(d.dir, "data", filepath.FromSlash(path)))
 }
 
 // controlPlane plays Protobase's move API.
@@ -206,7 +273,10 @@ func newWorldWithEnv(t *testing.T, env string) *world {
 	}}
 	out := &bytes.Buffer{}
 	client := &Client{API: api.URL, UploadURL: edge.URL + uploadPrefix, Token: testToken}
-	mover, err := New(context.Background(), client, docker, "pds", "", out, strings.NewReader("yes\n"))
+	for path, contents := range docker.snapshot {
+		docker.write(path, contents)
+	}
+	mover, err := New(context.Background(), client, LocateOptions{Docker: docker, Container: "pds"}, out, strings.NewReader("yes\n"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -229,8 +299,8 @@ func TestPrecopySendsBlobsAndDatabasesOnce(t *testing.T) {
 	}
 
 	w.out.Reset()
-	w.docker.snapshot["account.sqlite"] = "accounts v2"
-	delete(w.docker.snapshot, "actors/ab/"+testDID+"/key")
+	w.docker.write("account.sqlite", "accounts v2")
+	w.docker.remove("actors/ab/" + testDID + "/key")
 	if err := w.mover.Precopy(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -283,7 +353,7 @@ func TestPrecopyReportsWhatEachRunSent(t *testing.T) {
 		t.Fatalf("first run sent %+v and %+v", first.Media, first.Databases)
 	}
 
-	w.docker.snapshot["account.sqlite"] = "accounts v2"
+	w.docker.write("account.sqlite", "accounts v2")
 	if err := w.mover.Precopy(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -380,7 +450,7 @@ func TestRollbackStartsThePdsAgain(t *testing.T) {
 }
 
 func TestMapsContainerPathsThroughTheLongestMount(t *testing.T) {
-	s := &Source{Mounts: []mount{{Source: "/srv/pds", Destination: "/pds"}, {Source: "/mnt/blobs", Destination: "/pds/blocks"}}}
+	s := &Source{hostPath: mountMapper([]mount{{Source: "/srv/pds", Destination: "/pds"}, {Source: "/mnt/blobs", Destination: "/pds/blocks"}})}
 	for in, want := range map[string]string{"/pds/data": "/srv/pds/data", "/pds/blocks/x": "/mnt/blobs/x", "/pds": "/srv/pds"} {
 		if got, ok := s.Host(in); !ok || got != want {
 			t.Fatalf("%s: got %s", in, got)

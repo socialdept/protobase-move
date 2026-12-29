@@ -26,7 +26,6 @@ import (
 // Mover runs the commands.
 type Mover struct {
 	Client *Client
-	Docker Docker
 	Source *Source
 	Out    io.Writer
 	In     io.Reader
@@ -42,18 +41,24 @@ type Mover struct {
 }
 
 // New finds the PDS and builds a Mover.
-func New(ctx context.Context, client *Client, docker Docker, containerName, dir string, out io.Writer, in io.Reader) (*Mover, error) {
-	source, err := Find(ctx, docker, containerName, dir)
-	if err != nil {
-		return nil, err
-	}
+func New(ctx context.Context, client *Client, locate LocateOptions, out io.Writer, in io.Reader) (*Mover, error) {
 	if client.HTTP == nil {
 		client.HTTP = newHTTP()
+	}
+	reader, ok := in.(*bufio.Reader)
+	if !ok {
+		reader = bufio.NewReader(in)
+	}
+	in = reader
+	locate.In, locate.Out = in, out
+	source, err := Locate(ctx, locate)
+	if err != nil {
+		return nil, err
 	}
 	if source.Bucket != nil && source.Bucket.HTTP == nil {
 		source.Bucket.HTTP = client.HTTP
 	}
-	return &Mover{Client: client, Docker: docker, Source: source, Out: out, In: in, Workers: 8, Poll: 5 * time.Second, ProgressEvery: 2 * time.Second}, nil
+	return &Mover{Client: client, Source: source, Out: out, In: in, Workers: 8, Poll: 5 * time.Second, ProgressEvery: 2 * time.Second}, nil
 }
 
 // slot reads the slot and points uploads at its address unless one was given.
@@ -87,6 +92,59 @@ func (m *Mover) Connect(ctx context.Context) error {
 	return nil
 }
 
+// Describe says where the PDS and its data were found.
+func (m *Mover) Describe() {
+	s := m.Source
+	for _, line := range s.Found {
+		m.say("%s", line)
+	}
+	m.say("Hostname: %s, port %d", s.Hostname, s.Port)
+	m.say("Account database: %s", hostOrSame(s, s.AccountDB))
+	m.say("Actor stores: %s", hostOrSame(s, s.ActorsDir))
+	if s.Bucket != nil {
+		m.say("Blobs: S3 bucket %s", s.Env["PDS_BLOBSTORE_S3_BUCKET"])
+	} else {
+		m.say("Blobs: %s", s.BlobDirHost)
+	}
+}
+
+func hostOrSame(s *Source, p string) string {
+	if host, ok := s.Host(p); ok {
+		return host
+	}
+	return p
+}
+
+// Check finds the PDS, asks it for its status, lists its blobs and copies
+// its databases here, checking each copy. It sends nothing to Protobase.
+func (m *Mover) Check(ctx context.Context) error {
+	if running, err := m.Source.Runtime.Running(ctx); err == nil && !running {
+		m.say("The PDS is stopped, so its repos were not counted")
+	} else {
+		status, err := m.Source.Runtime.Status(ctx, m.Source)
+		if err != nil {
+			return err
+		}
+		m.say("%s runs %s with %d repos", m.Source.Hostname, status.Version, status.Repos)
+	}
+	blobs, err := m.listBlobs(ctx)
+	if err != nil {
+		return err
+	}
+	var size int64
+	for _, b := range blobs {
+		size += b.size
+	}
+	m.say("Blobs: %d (%s) in the %s blob store", len(blobs), humanBytes(size), m.blobstore())
+	snapshots, err := m.Source.Snapshots(ctx)
+	if err != nil {
+		return err
+	}
+	m.say("Databases: %d files copied and checked in %s (%s)", len(snapshots), m.Source.snapshotDirHost(), humanBytes(m.Source.dataBytes()))
+	m.say("Everything protobase-move needs was found. Nothing was sent.")
+	return nil
+}
+
 // Precopy uploads the blobs and databases while the PDS runs. Run it as
 // often as needed: each run sends only what changed.
 func (m *Mover) Precopy(ctx context.Context) (err error) {
@@ -117,7 +175,7 @@ func (m *Mover) check(ctx context.Context) (Status, []blob, error) {
 		return Status{}, nil, fmt.Errorf("the slot is %s, so there is nothing left to copy", slot.Phase)
 	}
 
-	status, err := m.Source.Status(ctx, m.Docker)
+	status, err := m.Source.Runtime.Status(ctx, m.Source)
 	if err != nil {
 		return Status{}, nil, err
 	}
@@ -150,7 +208,7 @@ func (m *Mover) Cutover(ctx context.Context, confirmed bool) (err error) {
 		return errors.New("the hostname is not proven yet. Nothing changed. Run cutover again once the record is in place")
 	}
 
-	status, err := m.Source.Status(ctx, m.Docker)
+	status, err := m.Source.Runtime.Status(ctx, m.Source)
 	if err != nil {
 		return err
 	}
@@ -161,10 +219,14 @@ func (m *Mover) Cutover(ctx context.Context, confirmed bool) (err error) {
 		return errors.New("stopped. Nothing changed")
 	}
 
-	if _, err := m.Docker.Run(ctx, "stop", "--time", "30", m.Source.Container); err != nil {
+	if err := m.Source.Runtime.Stop(ctx); err != nil {
 		return fmt.Errorf("the PDS could not be stopped: %w", err)
 	}
-	m.say("Stopped %s", m.Source.Container)
+	if running, err := m.Source.Runtime.Running(ctx); err == nil && running {
+		m.startAgain(errors.New("the PDS still runs after being stopped"))
+		return errors.New("the PDS still runs after being stopped, so nothing was handed over")
+	}
+	m.say("Stopped %s", m.Source.Runtime.Describe())
 
 	handedOver, importUnknown := false, false
 	defer func() {
@@ -172,7 +234,7 @@ func (m *Mover) Cutover(ctx context.Context, confirmed bool) (err error) {
 		case err == nil || handedOver:
 		case importUnknown:
 			m.say("The import's outcome is not known: %v", err)
-			m.say("%s stays stopped here. Run protobase-move status. If it failed, protobase-move rollback starts it here again.", m.Source.Container)
+			m.say("%s stays stopped here. Run protobase-move status. If it failed, protobase-move rollback starts it here again.", m.Source.Runtime.Describe())
 		default:
 			m.startAgain(err)
 		}
@@ -182,11 +244,7 @@ func (m *Mover) Cutover(ctx context.Context, confirmed bool) (err error) {
 		return err
 	}
 
-	env, err := os.ReadFile(m.Source.EnvPath)
-	if err != nil {
-		return err
-	}
-	sealed, err := Seal(slot.SealKey, []byte(SealableEnv(string(env))))
+	sealed, err := Seal(slot.SealKey, []byte(sealable(m.Source.Env)))
 	if err != nil {
 		return err
 	}
@@ -217,7 +275,7 @@ func (m *Mover) Cutover(ctx context.Context, confirmed bool) (err error) {
 			m.say("  %s  %s  %s", record.Type, record.Name, record.Value)
 		}
 	}
-	m.say("The container here stays stopped with its data. protobase-move rollback starts it again and stops the copy on Protobase, within the first hour. Anything written on Protobase since is not carried back.")
+	m.say("The PDS here stays stopped with its data. protobase-move rollback starts it again and stops the copy on Protobase, within the first hour. Anything written on Protobase since is not carried back.")
 	return nil
 }
 
@@ -227,10 +285,10 @@ func (m *Mover) Rollback(ctx context.Context) error {
 		return err
 	}
 	m.say("The copy on Protobase is stopped")
-	if _, err := m.Docker.Run(ctx, "start", m.Source.Container); err != nil {
-		return fmt.Errorf("the PDS here could not be started. Start %s by hand: %w", m.Source.Container, err)
+	if err := m.Source.Runtime.Start(ctx); err != nil {
+		return fmt.Errorf("the PDS here could not be started. Start %s by hand: %w", m.Source.Runtime.Describe(), err)
 	}
-	m.say("Started %s", m.Source.Container)
+	m.say("Started %s", m.Source.Runtime.Describe())
 	return nil
 }
 
@@ -267,11 +325,11 @@ func (m *Mover) sendRest(ctx context.Context) (err error) {
 }
 
 func (m *Mover) startAgain(cause error) {
-	m.say("Starting %s here again, since the move did not finish: %v", m.Source.Container, cause)
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	m.say("Starting %s here again, since the move did not finish: %v", m.Source.Runtime.Describe(), cause)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
 	defer cancel()
-	if _, err := m.Docker.Run(ctx, "start", m.Source.Container); err != nil {
-		m.say("It could not be started. Start %s by hand: %v", m.Source.Container, err)
+	if err := m.Source.Runtime.Start(ctx); err != nil {
+		m.say("It could not be started. Start %s by hand: %v", m.Source.Runtime.Describe(), err)
 	}
 }
 
@@ -305,30 +363,8 @@ func (m *Mover) report(status Status, blobs []blob) Report {
 	for _, b := range blobs {
 		r.BlobBytes += b.size
 	}
-	r.DataBytes = m.dataBytes()
+	r.DataBytes = m.Source.dataBytes()
 	return r
-}
-
-// dataBytes is the size of every database in the data directory: the
-// server's own and each account's store, leaving out protobase-move's work.
-func (m *Mover) dataBytes() int64 {
-	var total int64
-	work := m.Source.WorkDirHost()
-	_ = filepath.WalkDir(m.Source.DataDirHost, func(path string, d os.DirEntry, err error) error {
-		if err != nil {
-			return nil
-		}
-		if d.IsDir() && path == work {
-			return filepath.SkipDir
-		}
-		if !d.IsDir() && strings.Contains(d.Name(), ".sqlite") {
-			if info, err := d.Info(); err == nil {
-				total += info.Size()
-			}
-		}
-		return nil
-	})
-	return total
 }
 
 func (m *Mover) blobstore() string {
@@ -529,7 +565,7 @@ func (m *Mover) uploadBlobs(ctx context.Context, blobs []blob, tr *tracker) erro
 // uploadDatabases copies every database, uploads the copies the edge does
 // not already hold, and removes staged files the server no longer has.
 func (m *Mover) uploadDatabases(ctx context.Context, tr *tracker) error {
-	snapshots, err := m.Source.Snapshots(ctx, m.Docker)
+	snapshots, err := m.Source.Snapshots(ctx)
 	if err != nil {
 		return err
 	}
@@ -547,7 +583,7 @@ func (m *Mover) uploadDatabases(ctx context.Context, tr *tracker) error {
 		local        = map[string]bool{}
 		changed      []upload
 		changedBytes int64
-		root         = filepath.Join(m.Source.WorkDirHost(), "snapshot")
+		root         = m.Source.snapshotDirHost()
 	)
 	sort.Slice(snapshots, func(i, j int) bool { return snapshots[i].Path < snapshots[j].Path })
 	for _, snap := range snapshots {
@@ -592,7 +628,7 @@ type state struct {
 	Blobs map[string]bool `json:"blobs"`
 }
 
-func (m *Mover) statePath() string { return filepath.Join(m.Source.WorkDirHost(), "state.json") }
+func (m *Mover) statePath() string { return filepath.Join(m.Source.WorkDirHost, "state.json") }
 
 func (m *Mover) loadState() (*state, error) {
 	s := &state{Blobs: map[string]bool{}}
@@ -613,7 +649,7 @@ func (m *Mover) loadState() (*state, error) {
 }
 
 func (m *Mover) saveState(s *state) error {
-	if err := os.MkdirAll(m.Source.WorkDirHost(), 0o700); err != nil {
+	if err := os.MkdirAll(m.Source.WorkDirHost, 0o700); err != nil {
 		return err
 	}
 	raw, err := json.Marshal(s)
@@ -629,7 +665,7 @@ func (m *Mover) saveState(s *state) error {
 
 func (m *Mover) confirm(prompt string) bool {
 	fmt.Fprint(m.Out, prompt)
-	line, _ := bufio.NewReader(m.In).ReadString('\n')
+	line, _ := readLine(m.In)
 	return strings.TrimSpace(line) == "yes"
 }
 
